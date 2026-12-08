@@ -93,7 +93,7 @@ cp .env.production.example .env   # set POSTGRES_PASSWORD, JWT_SECRET, PUBLIC_AP
 docker compose up -d --build      # db + backend (runs migrations) + frontend
 ```
 
-- The backend runs with `ENVIRONMENT=production` and **refuses to start** with the default JWT secret, the example database password, or `CORS_ORIGINS=*`.
+- `ENVIRONMENT` is one of `development`, `test`, `staging`, `production`. Staging and production apply the same checks and hardening (no API docs, HSTS, `ORIGIN_VERIFY_SECRET` required unless a setup without CloudFront opts out with `ALLOW_MISSING_ORIGIN_VERIFY=true`, as `docker-compose.yml` and `render.yaml` do); any other value is refused at start-up. The backend runs with `ENVIRONMENT=production` (or `staging`) and **refuses to start** with the default JWT secret, the example database password, or `CORS_ORIGINS=*`.
 - Put both services behind HTTPS (a reverse proxy or load balancer). Expose the frontend (port 3000) and the backend port 8000 for WebSockets, or route `wss://` to the backend and set `PUBLIC_WS_URL`.
 - Run **one backend worker** (the default): live-update connections live in process memory. Scaling out needs a shared message broker (e.g. Redis pub/sub).
 - Sign-in and registration are rate limited per client address (`AUTH_RATE_LIMIT_PER_MINUTE`, in memory, per process).

@@ -1,0 +1,16 @@
+{
+  "agent": { "run_as_user": "root" },
+  "logs": {
+    "logs_collected": {
+      "journald": {
+        "collect_list": [
+          {
+            "log_group_name": "/itm/staging/backend",
+            "log_stream_name": "{instance_id}",
+            "units": ["itam-backend"]
+          }
+        ]
+      }
+    }
+  }
+}

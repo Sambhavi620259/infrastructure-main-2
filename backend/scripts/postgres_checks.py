@@ -280,11 +280,12 @@ pg_log = open(os.path.join(BACKEND, ".pgcheck.log")).read()
 check("the log never contains the origin secret, the JWT secret or the seeded password",
       ORIGIN_SECRET not in pg_log and JWT not in pg_log and "A-long-seed-password-1" not in pg_log)
 check("start-up says origin verification is on", "Origin verification is on" in pg_log, pg_log[-200:])
-# Production WITHOUT the origin secret (how Docker and local production-mode runs behave): it must start, and warn.
+# Production WITHOUT the origin secret and WITH the explicit opt-out (how Docker Compose and Render run): it must start, and warn.
 port_n = free_port()
 with open(os.path.join(BACKEND, ".pgcheck3.log"), "wb") as handle_n:
     env_n = {**os.environ, **PROD}
     env_n.pop("ORIGIN_VERIFY_SECRET")
+    env_n["ALLOW_MISSING_ORIGIN_VERIFY"] = "true"
     server_n = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port_n), "--no-proxy-headers"],
                                 cwd=BACKEND, env=env_n, stdout=handle_n, stderr=subprocess.STDOUT)
     up_n = False
@@ -304,8 +305,24 @@ with open(os.path.join(BACKEND, ".pgcheck3.log"), "wb") as handle_n:
     except subprocess.TimeoutExpired:
         server_n.kill()
 log_n = open(os.path.join(BACKEND, ".pgcheck3.log")).read()
-check("production without ORIGIN_VERIFY_SECRET still starts and signs in with no header (Docker / local behaviour)", up_n and code_n == 200, (up_n, code_n))
+check("production without ORIGIN_VERIFY_SECRET but with ALLOW_MISSING_ORIGIN_VERIFY=true still starts and signs in with no header (Docker Compose / Render behaviour)", up_n and code_n == 200, (up_n, code_n))
 check("and it logs a warning that requests are not verified as coming through CloudFront", "ORIGIN_VERIFY_SECRET is not set" in log_n, log_n[-200:])
+# The same configuration WITHOUT the opt-out must be refused at start-up (staging and production require the secret).
+env_r = {**os.environ, **PROD}
+env_r.pop("ORIGIN_VERIFY_SECRET")
+env_r.pop("ALLOW_MISSING_ORIGIN_VERIFY", None)
+log_r_path = os.path.join(BACKEND, ".pgcheck4.log")
+with open(log_r_path, "wb") as handle_r:
+    server_r = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(free_port()), "--no-proxy-headers"],
+                                cwd=BACKEND, env=env_r, stdout=handle_r, stderr=subprocess.STDOUT)
+    try:
+        code_r = server_r.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        server_r.kill()
+        code_r = "still running"
+log_r = open(log_r_path).read()
+check("production without ORIGIN_VERIFY_SECRET and without the opt-out refuses to start", code_r not in (0, "still running") and "ORIGIN_VERIFY_SECRET is required" in log_r, (code_r, log_r[-200:]))
+check("and that refusal does not print the database password", __import__("urllib.parse").parse.urlparse(URL).password not in log_r, log_r[-200:])
 # No silent fallback to SQLite: an unreachable PostgreSQL must stop start-up.
 unreachable = URL.rsplit("@", 1)[0] + "@127.0.0.1:1/" + URL.rsplit("/", 1)[1]
 port = free_port()
@@ -319,7 +336,7 @@ with open(os.path.join(BACKEND, ".pgcheck2.log"), "wb") as handle:
         exit_code = "still running"
 check("with PostgreSQL unreachable, production start-up fails instead of falling back to SQLite",
       exit_code not in (0, "still running"), exit_code)
-for leftover_log in (".pgcheck.log", ".pgcheck2.log", ".pgcheck3.log"):
+for leftover_log in (".pgcheck.log", ".pgcheck2.log", ".pgcheck3.log", ".pgcheck4.log"):
     try:
         os.remove(os.path.join(BACKEND, leftover_log))
     except OSError:

@@ -53,10 +53,11 @@ for _name, _body in (("python", f'exec "{sys.executable}" "$@"'), ("pip", f'exec
     open(_path, "w").write("#!/usr/bin/env bash\n" + _body + "\n")
     os.chmod(_path, 0o755)
 ENV_FILE = os.path.join(ROOT, "itam.env")
+SECRETS_FILE = os.path.join(ROOT, "itam-secrets.env")   # like /etc/itam/itam-secrets.env (EnvironmentFile=-)
 JWT = "release-flow-secret-0123456789abcdef0123456789abcd"
 PASSWORD = "A-long-seed-password-1"
 ORIGIN_SECRET = "rf" + "Mn6" * 15
-GOOD_ENV = f"""ENVIRONMENT=production
+GOOD_ENV = f"""ENVIRONMENT={os.environ.get("RELEASE_TEST_ENVIRONMENT", "production")}
 DATABASE_URL={URL}
 JWT_SECRET={JWT}
 ORIGIN_VERIFY_SECRET={ORIGIN_SECRET}
@@ -75,12 +76,12 @@ PIDFILE="{ROOT}/pid"
 if [ -f "$PIDFILE" ]; then kill -TERM "$(cat $PIDFILE)" 2>/dev/null; sleep 1; kill -9 "$(cat $PIDFILE)" 2>/dev/null; rm -f "$PIDFILE"; fi
 [ "$1" = "stop" ] && exit 0
 cd "{APP}/current/backend" || exit 1
-set -a; . "{ENV_FILE}"; set +a
+set -a; . "{ENV_FILE}"; [ -r "{SECRETS_FILE}" ] && . "{SECRETS_FILE}"; set +a
 nohup "{sys.executable}" -m uvicorn app.main:app --host 127.0.0.1 --port {PORT} --workers 1 --no-proxy-headers >> "{LOG}" 2>&1 &
 echo $! > "$PIDFILE"
 """)
 os.chmod(STUB, 0o755)
-ENV = {**os.environ, "ITAM_ROOT": ROOT, "ITAM_ENV_FILE": ENV_FILE, "SYSTEMCTL": STUB, "PYTHON": sys.executable,
+ENV = {**os.environ, "ITAM_ROOT": ROOT, "ITAM_ENV_FILE": ENV_FILE, "ITAM_SECRETS_FILE": SECRETS_FILE, "SYSTEMCTL": STUB, "PYTHON": sys.executable,
        "ITAM_HEALTH_URL": f"http://127.0.0.1:{PORT}/api/health/ready", "ITAM_HEALTH_TRIES": "20"}
 ENV.pop("DATABASE_URL", None)
 ENV.pop("JWT_SECRET", None)
@@ -171,9 +172,43 @@ try:
     time.sleep(1.1)
     refused = run("deploy.sh", make_tarball("r4.tgz"))
     check("deploy.sh stops with exit 3 and says the configuration was refused",
-          refused.returncode == 3 and "Unsafe production configuration" in refused.stdout + refused.stderr, (refused.returncode, refused.stderr[-300:]))
+          refused.returncode == 3 and f"Unsafe {os.environ.get('RELEASE_TEST_ENVIRONMENT', 'production')} configuration" in refused.stdout + refused.stderr, (refused.returncode, refused.stderr[-300:]))
     check("current did not move and the old release is still serving", current() == before and healthy())
     check("the error does not repeat the database password", URL.split(":")[2].split("@")[0] not in refused.stdout + refused.stderr)
+    open(ENV_FILE, "w").write(GOOD_ENV)
+
+    # Origin secret and database pin rules apply to deploy.sh's own configuration check too.
+    env_name = os.environ.get("RELEASE_TEST_ENVIRONMENT", "production")
+    from urllib.parse import urlparse
+    parsed = urlparse(URL.replace("postgresql+psycopg2", "postgresql"))
+    for label, text, needle in (
+        ("an environment file without ORIGIN_VERIFY_SECRET", "".join(l + "\n" for l in GOOD_ENV.splitlines() if not l.startswith("ORIGIN_VERIFY_SECRET")), "ORIGIN_VERIFY_SECRET is required"),
+        ("ORIGIN_VERIFY_SECRET equal to JWT_SECRET", GOOD_ENV.replace(ORIGIN_SECRET, JWT), "must be different from JWT_SECRET"),
+        ("a database pin that names another host", GOOD_ENV + "EXPECTED_DATABASE_HOST=other-environment.example\n", "EXPECTED_DATABASE_HOST"),
+        ("a database pin that names another database", GOOD_ENV + f"EXPECTED_DATABASE_NAME=not_{parsed.path.lstrip('/')}\n", "EXPECTED_DATABASE_NAME"),
+    ):
+        open(ENV_FILE, "w").write(text)
+        before = current()
+        time.sleep(1.1)
+        refused = run("deploy.sh", make_tarball("r4b.tgz"))
+        combined = refused.stdout + refused.stderr
+        check(f"deploy.sh refuses {label} (exit 3)", refused.returncode == 3 and needle in combined, (refused.returncode, combined[-250:]))
+        check("  and nothing moved, nothing leaked", current() == before and healthy() and parsed.password not in combined and JWT not in combined and ORIGIN_SECRET not in combined)
+    # The secrets live in a second file (what fetch-secrets.sh writes) and the pins in the first: deploy.sh must read both.
+    secret_names = ("DATABASE_URL", "JWT_SECRET", "ORIGIN_VERIFY_SECRET")
+    open(ENV_FILE, "w").write("".join(l + "\n" for l in GOOD_ENV.splitlines() if l.split("=")[0] not in secret_names)
+                              + f"EXPECTED_DATABASE_HOST={parsed.hostname}\nEXPECTED_DATABASE_NAME={parsed.path.lstrip('/')}\n")
+    open(SECRETS_FILE, "w").write("".join(f"{l.split('=')[0]}='{l.split('=', 1)[1]}'\n" for l in GOOD_ENV.splitlines() if l.split("=")[0] in secret_names))
+    time.sleep(1.1)
+    log_before = len(open(LOG).read())
+    split = run("deploy.sh", make_tarball("r4c.tgz"))
+    check("deploy.sh succeeds with the secrets in itam-secrets.env, matching database pins in itam.env (exit 0)", split.returncode == 0, (split.returncode, (split.stdout + split.stderr)[-300:]))
+    check("  and the service is healthy with the values from BOTH files", healthy())
+    check("  and the new service start logs no pin warning (earlier releases in the same log did)", "EXPECTED_DATABASE_HOST is not set" not in open(LOG).read()[log_before:])
+    os.remove(SECRETS_FILE)
+    time.sleep(1.1)
+    nosecrets = run("deploy.sh", make_tarball("r4d.tgz"))
+    check("without the secrets file those settings are incomplete: deploy.sh refuses (exit 3)", nosecrets.returncode == 3, (nosecrets.returncode, (nosecrets.stdout + nosecrets.stderr)[-250:]))
     open(ENV_FILE, "w").write(GOOD_ENV)
 
     print("Graceful stop")

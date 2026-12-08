@@ -59,10 +59,18 @@ async def lifespan(app: FastAPI):
     # so migrations are the single source of truth.
     if settings.ORIGIN_VERIFY_SECRET:
         logging.getLogger("app").info("Origin verification is on: requests need the X-Origin-Verify header from CloudFront.")
-    elif settings.is_production:
+    elif not settings.is_local:
         logging.getLogger("app").warning(
-            "ORIGIN_VERIFY_SECRET is not set: this API accepts requests that did not come through CloudFront."
+            "ORIGIN_VERIFY_SECRET is not set (ALLOW_MISSING_ORIGIN_VERIFY=true): this API accepts requests that did not "
+            "come through CloudFront."
         )
+    if not settings.is_local:
+        for name in ("EXPECTED_DATABASE_HOST", "EXPECTED_DATABASE_NAME"):
+            if not getattr(settings, name):
+                logging.getLogger("app").warning(
+                    "%s is not set: nothing stops this %s environment from being pointed at another environment's "
+                    "database. Set it in the environment's own config file.", name, settings.environment_name,
+                )
     seed_initial_users()
     warranty_task = asyncio.create_task(warranty_alert_loop())
     logging.getLogger("app").info(
@@ -80,7 +88,7 @@ async def lifespan(app: FastAPI):
     logging.getLogger("app").info("ITAM API stopped.")
 
 # The interactive API docs are for development; production does not publish the schema.
-_docs = {} if not settings.is_production else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+_docs = {} if settings.is_local else {"docs_url": None, "redoc_url": None, "openapi_url": None}
 app = FastAPI(title="ITAM API", lifespan=lifespan, **_docs)
 
 # Configure CORS for frontend connection

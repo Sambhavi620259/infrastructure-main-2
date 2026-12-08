@@ -66,26 +66,26 @@ Private bucket, Block Public Access on, versioning on (this is the frontend roll
 ## 4A. Origin verification header (`X-Origin-Verify`)
 Purpose: the API refuses every request that did not come through CloudFront, so the security group is not the only thing between the internet and port 443, and a forged `X-Forwarded-For` cannot reach the rate limits.
 
-**How the API behaves** (`ORIGIN_VERIFY_SECRET` in `/etc/itam/itam.env`; code in `backend/app/core/http_guard.py`, covered by automated tests in `security_test.py`, `deploy_readiness_test.py`, `postgres_checks.py` and `release_flow_test.py`):
+**How the API behaves** (`ORIGIN_VERIFY_SECRET` is a secret: it comes from the SSM parameter `/itam/<environment>/<service>/ORIGIN_VERIFY_SECRET` and is written to `/etc/itam/itam-secrets.env` by `deploy/ec2/fetch-secrets.sh`, never to the non-secret `/etc/itam/itam.env`; code in `backend/app/core/http_guard.py`, covered by automated tests in `security_test.py`, `deploy_readiness_test.py`, `postgres_checks.py` and `release_flow_test.py`):
 - Secret set: every HTTP request and every WebSocket handshake must carry `X-Origin-Verify` with exactly that value, or the API answers `403 {"detail":"Forbidden."}` (a WebSocket is closed before it opens). Public pages of the API, sign-in and CORS preflights are included. The comparison is constant-time.
 - `/api/health`, `/api/health/live` and `/api/health/ready` stay open without the header, because `deploy.sh` and your monitors call them on the instance. They return only `{"status": ...}`.
-- Secret empty (the default): nothing is checked. Local development and Docker behave exactly as before. **Do not set it for Docker/local runs**: the Next.js proxy used there does not send the header.
-- In production the value must be at least 32 characters and not a `CHANGE_ME` placeholder, or the API refuses to start. If it is empty in production the API starts and logs a warning.
+- Secret empty: nothing is checked. That is only allowed for local development (`ENVIRONMENT=development`/`test`) and for deployments with no CloudFront in front (Docker Compose, Render), which say so explicitly with `ALLOW_MISSING_ORIGIN_VERIFY=true`. **Do not set a secret for Docker/local runs**: the Next.js proxy used there does not send the header.
+- In staging and production the secret is REQUIRED: it must be at least 32 characters, not a `CHANGE_ME` placeholder and not equal to `JWT_SECRET`, or the API (and `deploy.sh`'s configuration check) refuses to start. Only with `ALLOW_MISSING_ORIGIN_VERIFY=true` may it be empty, and then the API starts and logs a warning. Roll out in this order: create the secret, set the CloudFront origin custom header, then deploy the release that requires it.
 - The value is never logged, never returned (not even in the 403), never in the frontend code or in `./out` (`npm run check:static` fails if the build output mentions `ORIGIN_VERIFY` or `X-Origin-Verify`), and the template in Git holds only `CHANGE_ME`.
 
 **What DevOps configures**
 1. Generate the secret once, on a trusted machine: `python3 -c "import secrets; print(secrets.token_urlsafe(48))"`. It must differ from `JWT_SECRET`.
-2. Store it in **AWS Secrets Manager or SSM Parameter Store (SecureString)**. Not in Git, a ticket, chat, or a CloudFormation/Terraform file in plain text (read it from the secret store at apply time, and mark the variable sensitive).
-3. **API instance:** write it into `/etc/itam/itam.env` (owner root, mode 600) as `ORIGIN_VERIFY_SECRET=<value>`, for example with an SSM Run Command that reads the parameter, then restart `itam-backend`. Do not put it on a command line (it would show in `ps` and shell history) or in the systemd unit.
+2. Store it in **AWS SSM Parameter Store as a SecureString** named `/itam/<environment>/<service>/ORIGIN_VERIFY_SECRET` (for staging `/itam/staging/backend/ORIGIN_VERIFY_SECRET`). Not in Git, a ticket, chat, or a CloudFormation/Terraform file in plain text (read it from the secret store at apply time, and mark the variable sensitive).
+3. **API instance:** run `sudo /home/ec2-user/itam/bin/fetch-secrets.sh /itam/<environment>/<service>/ <region>`: it writes the value into `/etc/itam/itam-secrets.env` (owner root, group ec2-user, mode 640; `deploy.sh` runs as `ec2-user` and must be able to read it, systemd reads it as root), then restart `itam-backend` (a deploy does that). Do **not** put it in `/etc/itam/itam.env` (the non-secret file), on a command line (it would show in `ps` and shell history) or in the systemd unit. Details and the optional one-file alternative: `deploy/ec2/README.md` section 1.5.
 4. **CloudFront:** on the **API origin** only (not the S3 origin), add an **origin custom header** named `X-Origin-Verify` with the same value. CloudFront sends it only to the origin, never to visitors, and overwrites a header of that name sent by a visitor. Do **not** add `X-Origin-Verify` to any origin request policy or "forward headers" list (that would let a visitor choose it). Treat read access to the distribution configuration (`cloudfront:GetDistribution*`) as secret-level: custom header values are visible there; keep it to the few people who need it.
 5. nginx on the instance: leave the header alone (the sample passes it through), and never add it to an access-log format.
 6. Verify (from your laptop, after both sides are set): `curl -i https://<site domain>/api/auth/registration-options` returns **200** (CloudFront added the header); `curl -i https://api-origin.example.com/api/auth/registration-options` (straight to the origin, no header) returns **403**; `https://api-origin.example.com/api/health/ready` returns 200. Then prove CloudFront overwrites a forged header: `curl -i -H "X-Origin-Verify: forged" https://<site domain>/api/auth/registration-options` must still return **200** (if it returns 403, the custom header is not being applied on this origin).
 
 **Rotating it without downtime** (do this on a schedule, and immediately if it may have leaked):
 1. Generate a new secret and store it.
-2. On the instance set `ORIGIN_VERIFY_SECRET=<new>` and `ORIGIN_VERIFY_SECRET_PREVIOUS=<old>`; restart `itam-backend`. The API now accepts either.
+2. In SSM set `ORIGIN_VERIFY_SECRET_PREVIOUS` = `<old>` and `ORIGIN_VERIFY_SECRET` = `<new>` (SecureString, under the same path), run `fetch-secrets.sh` on the instance (it regenerates `/etc/itam/itam-secrets.env`) and restart `itam-backend`. The API now accepts either.
 3. Update the CloudFront origin custom header to `<new>` and wait until the distribution status is "Deployed".
-4. Remove `ORIGIN_VERIFY_SECRET_PREVIOUS` from the instance; restart. The old value stops working.
+4. Delete the `ORIGIN_VERIFY_SECRET_PREVIOUS` parameter in SSM, run `fetch-secrets.sh` again (the file is regenerated without it) and restart. The old value stops working.
 (Skipping step 2 means every request fails with 403 between steps 3 and the instance update.)
 
 **Troubleshooting:** everything returns 403 through CloudFront: the two values differ (check for a trailing space or newline when pasting; the API trims whitespace, CloudFront does not), or the header is on the wrong origin. The journal shows at most one line a minute, `Refused a request without a valid origin verification header (METHOD /path)`, with no values.
@@ -115,7 +115,7 @@ It maps clean URLs to the static files: `/` to `/index.html`, `/tickets` to `/ti
 | Item | Where |
 |---|---|
 | Frontend build variable | `NEXT_PUBLIC_WS_URL=wss://<site domain>` |
-| API variables | `deploy/ec2/itam.env.example` (required: `ENVIRONMENT=production`, `DATABASE_URL` (RDS, `?sslmode=require`), `JWT_SECRET`, `CORS_ORIGINS=https://<site domain>`; also `ORIGIN_VERIFY_SECRET` (section 4A), `TRUSTED_PROXY_COUNT=2`, `SEED_SUPER_ADMIN_*`) |
+| API variables | non-secret, `/etc/itam/itam.env` (`deploy/ec2/itam.env.example`): `ENVIRONMENT=staging` or `production`, `EXPECTED_DATABASE_HOST`/`_NAME`, `CORS_ORIGINS=https://<site domain>`, `TRUSTED_PROXY_COUNT=2`, `SEED_SUPER_ADMIN_EMAIL`. Secrets, from SSM into `/etc/itam/itam-secrets.env` (`deploy/ec2/itam-secrets.env.example`): `DATABASE_URL` (RDS, `?sslmode=require`), `JWT_SECRET`, `ORIGIN_VERIFY_SECRET` (section 4A), `SEED_SUPER_ADMIN_PASSWORD` |
 | CloudFront origin custom header | `X-Origin-Verify: <ORIGIN_VERIFY_SECRET>` on the API origin only (section 4A) |
 | TLS terminator on the instance | `deploy/ec2/nginx-itam.conf.example` |
 | Variables that are NOT used with this architecture | `BACKEND_API_URL`, `BACKEND_PROXY_KEY`, `PROXY_SHARED_SECRET` (they belong to the Next.js proxy used by Docker/local development) |
@@ -123,7 +123,7 @@ It maps clean URLs to the static files: `/` to `/index.html`, `/tickets` to `/ti
 | WebSocket paths | `/api/assets/ws/{company_id}`, `/api/physical-audit/ws/{session_id}` |
 | One API instance | rate limits, live updates and the daily alert job are in process memory: run one instance, one worker |
 | Database | RDS PostgreSQL 16, private; migrations run by `deploy/ec2/deploy.sh` (`alembic upgrade head`) |
-| Order | RDS + security groups, instance + TLS terminator + certificate, `/etc/itam/itam.env`, `deploy.sh` (API healthy), S3 bucket, build and upload, response headers policy, function, distribution, DNS, invalidation, smoke test |
+| Order | RDS + security groups, instance + TLS terminator + certificate, `/etc/itam/itam.env` and `fetch-secrets.sh` (-> `/etc/itam/itam-secrets.env`), `deploy.sh` (API healthy), S3 bucket, build and upload, response headers policy, function, distribution, DNS, invalidation, smoke test |
 
 ## 8. Smoke test after the first deployment
 Open `https://<domain>/` (lands on the sign-in page); sign in as the seeded Super Admin (lands on `/super-admin`); open a deep link and refresh it (for example `/users/<id>`); check the browser's network tab shows `/api/...` calls answered 200; response headers on the HTML match section 6; `https://<domain>/api/health/ready` returns `{"status":"ok"}`; calling the API origin name directly without the header returns 403 on every path except the health endpoints (section 4A, step 6); `https://<domain>/api/docs` returns 404 (docs are off in production).

@@ -80,7 +80,7 @@ class SecurityHeadersMiddleware:
             # The API serves JSON and file downloads only, never pages.
             (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'"),
         ]
-        if settings.is_production:
+        if not settings.is_local:
             headers.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
         self.headers = headers
 

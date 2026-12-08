@@ -7,12 +7,15 @@
 #   $ITAM_ROOT/itam/current -> $ITAM_ROOT/itam-releases/<release-id>   (the active release)
 #   $ITAM_ROOT/itam/venv                                              (Python environment, outside releases)
 #   $ITAM_ROOT/itam-releases/<release-id>/backend/...                  (disposable)
-#   /etc/itam/itam.env                                                 (configuration and secrets, outside releases)
+#   /etc/itam/itam.env                                                 (non-secret configuration, outside releases)
+#   /etc/itam/itam-secrets.env                                         (secrets from SSM, written by fetch-secrets.sh; optional)
 # The database is RDS; uploaded files live in it too, so no release directory holds user data.
 set -euo pipefail
 
 ITAM_ROOT="${ITAM_ROOT:-/home/ec2-user}"
 ENV_FILE="${ITAM_ENV_FILE:-/etc/itam/itam.env}"
+# Optional second file written by fetch-secrets.sh (secrets from AWS SSM Parameter Store). Same format, read after ENV_FILE.
+SECRETS_FILE="${ITAM_SECRETS_FILE:-/etc/itam/itam-secrets.env}"
 SERVICE="${ITAM_SERVICE:-itam-backend}"
 SYSTEMCTL="${SYSTEMCTL:-sudo systemctl}"
 PYTHON="${PYTHON:-python3}"
@@ -24,6 +27,14 @@ APP="$ITAM_ROOT/itam"; RELEASES="$ITAM_ROOT/itam-releases"
 TARBALL="${1:?usage: deploy.sh <release-tarball.tgz>}"
 [ -f "$TARBALL" ] || { echo "no such file: $TARBALL" >&2; exit 2; }
 [ -f "$ENV_FILE" ] || { echo "missing $ENV_FILE (configuration lives outside the release)" >&2; exit 2; }
+# This script runs as the deploy user (ec2-user), not root: the file must be readable by it (root:ec2-user, mode 640).
+[ -r "$ENV_FILE" ] || { echo "$ENV_FILE exists but $(id -un) cannot read it. Fix: sudo chown root:ec2-user $ENV_FILE && sudo chmod 640 $ENV_FILE" >&2; exit 2; }
+if [ -e "$SECRETS_FILE" ] && [ ! -r "$SECRETS_FILE" ]; then
+  echo "$SECRETS_FILE exists but $(id -un) cannot read it. Fix: sudo chown root:ec2-user $SECRETS_FILE && sudo chmod 640 $SECRETS_FILE" >&2; exit 2
+fi
+command -v "$PYTHON" >/dev/null 2>&1 || { echo "$PYTHON not found. Install Python 3.11+ and pass PYTHON=python3.11 (see README)" >&2; exit 2; }
+"$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
+  || { echo "$PYTHON is $("$PYTHON" -V 2>&1); this application needs Python 3.11+. Pass PYTHON=python3.11 (see README)" >&2; exit 2; }
 
 RELEASE_ID="$(date -u +%Y%m%d%H%M%S)"
 NEW="$RELEASES/$RELEASE_ID"
@@ -39,12 +50,12 @@ echo "== dependencies (pinned in requirements.txt)"
 "$APP/venv/bin/pip" install --quiet -r "$NEW/backend/requirements.txt"
 
 echo "== validate configuration (production safety checks, no database connection)"
-( set -a; . "$ENV_FILE"; set +a; cd "$NEW/backend" && "$APP/venv/bin/python" -c \
+( set -a; . "$ENV_FILE"; [ -r "$SECRETS_FILE" ] && . "$SECRETS_FILE"; set +a; cd "$NEW/backend" && "$APP/venv/bin/python" -c \
   "from app.core.config import settings; settings.check_production_safety(); print('configuration ok')" ) \
   || { echo "configuration refused; the old release keeps running" >&2; rm -rf "$NEW"; exit 3; }
 
 echo "== database migrations (alembic upgrade head)"
-( set -a; . "$ENV_FILE"; set +a; cd "$NEW/backend" && "$APP/venv/bin/python" -m alembic upgrade head ) \
+( set -a; . "$ENV_FILE"; [ -r "$SECRETS_FILE" ] && . "$SECRETS_FILE"; set +a; cd "$NEW/backend" && "$APP/venv/bin/python" -m alembic upgrade head ) \
   || { echo "migration failed; the old release keeps running" >&2; rm -rf "$NEW"; exit 4; }
 
 wait_healthy() {

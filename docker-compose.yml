@@ -22,6 +22,9 @@ services:
     restart: unless-stopped
     environment:
       ENVIRONMENT: production
+      # No CloudFront in front here (the Next.js proxy is, and it sends no X-Origin-Verify header), so the origin
+      # secret that staging/production on AWS REQUIRE is explicitly opted out. Do not copy this line to an AWS setup.
+      ALLOW_MISSING_ORIGIN_VERIFY: "true"
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-itam_user}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-itam_db}
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
       CORS_ORIGINS: ${PUBLIC_APP_URL:-http://localhost:3000}
